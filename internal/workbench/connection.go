@@ -759,7 +759,6 @@ const (
 	modalRenameTab
 	modalLocalStartupCommand
 	modalDesktopResolution
-	modalDesktopTyping
 	modalAIRename
 	modalCloseTabs
 	modalQuitKeepWindows
@@ -1364,6 +1363,7 @@ func (state *State) Wake() {
 	state.pumpForwards()
 	state.pumpTransfer()
 	defer state.syncShortcutCapture()
+	state.offerClipboard()
 	state.runLaunches()
 	if state.updateAtStart && !state.updateStarted && !updatesManagedByServer() {
 		state.updateStarted = true
@@ -2038,9 +2038,6 @@ func (state *State) closeModal() {
 	}
 	if state.modal == modalTerminalInput {
 		state.inputConfirmation = terminalInputConfirmation{}
-	}
-	if state.modal == modalDesktopTyping {
-		state.desktopTyping = desktopTypingConfirmation{}
 	}
 	if state.modal == modalPasteReview {
 		state.pasteReview = pasteReviewUI{}

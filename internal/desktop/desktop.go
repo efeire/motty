@@ -55,10 +55,6 @@ const (
 // content), positive X is right.
 type Wheel struct{ X, Y int }
 
-// MaxRDPTypedRunes bounds one RDP SendText call. Check the whole input before
-// sending any keys when typing the clipboard into a remote window.
-const MaxRDPTypedRunes = 16 << 10
-
 // Modifiers is a set of held modifier keys.
 type Modifiers uint8
 
@@ -290,13 +286,6 @@ type FileClipboard interface {
 	SetClipboardFiles(paths []string) (FileOffer, error)
 }
 
-// ContextFileClipboard lets a caller abandon a folder walk when a newer copy
-// or a change of focus has superseded it. Cancelling after publication does
-// not interrupt a paste the server has already started reading.
-type ContextFileClipboard interface {
-	SetClipboardFilesContext(ctx context.Context, paths []string) (FileOffer, error)
-}
-
 // ImageClipboard is a Session that can give the picture on this computer's
 // clipboard to the remote system's clipboard, so that its user pastes it: RDP
 // does; VNC carries text only.
@@ -305,12 +294,6 @@ type ImageClipboard interface {
 	// SetClipboardImage makes the PNG picture what the remote clipboard holds,
 	// replacing the text it held before.
 	SetClipboardImage(png []byte) error
-}
-
-// ClipboardPauser stops sharing new content on blur while allowing the OS to
-// finish reading a file list already placed on its clipboard.
-type ClipboardPauser interface {
-	PauseClipboardSharing(version uint64)
 }
 
 // ClipboardSharer is a Session whose clipboard exchange can be turned on and
@@ -393,9 +376,6 @@ type FileProgress struct {
 
 // ReceivedFiles is a remote file list saved on this computer.
 type ReceivedFiles struct {
-	// Discard removes the staged download if it cannot be handed to the
-	// system clipboard. Once published, another application may read it.
-	Discard func()
 	// Paths are the top-level files and folders, absolute and local.
 	Paths []string
 	// Files and Folders count what arrived; Bytes is their total size.
@@ -799,8 +779,6 @@ type Dialer func(ctx context.Context, network, address string) (net.Conn, error)
 type ClipboardOfferStatus struct {
 	Version                            uint64
 	Ready, Pending, Accepted, Rejected bool
-	Remote                             bool
-	RemoteVersion                      uint64
 }
 type ClipboardConfirmer interface {
 	ClipboardOfferStatus() ClipboardOfferStatus

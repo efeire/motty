@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
-	"unicode/utf8"
 
 	"github.com/vivaui/viva/audio"
 
@@ -59,7 +58,7 @@ const (
 	// security negotiation, authentication and the capability exchange.
 	handshakeTimeout = 45 * time.Second
 	// maxTyped bounds a SendText, which types a character at a time.
-	maxTyped = desktop.MaxRDPTypedRunes
+	maxTyped = 16 << 10
 )
 
 // Session is a desktop.Session on an RDP connection.
@@ -81,12 +80,6 @@ type Session struct {
 	sharing     bool
 	remoteFiles desktop.ReceivedFiles
 	hasFiles    bool
-	// The channel can replace its clipboard before its update callback has
-	// had a chance to clear the previous download from this session.
-	remoteFilesGeneration uint64
-	// A pending response expires when the user leaves the session or copies
-	// something newer, even if it is already being decoded.
-	awaitingText, awaitingFiles bool
 	// remoteFileList is the server's file list when the caller reads it on
 	// demand instead of downloading it, and hasFileList says one arrived.
 	remoteFileList desktop.ClipboardFileList
@@ -132,8 +125,6 @@ var _ desktop.Session = (*Session)(nil)
 var _ desktop.FileReceiver = (*Session)(nil)
 var _ desktop.FileLister = (*Session)(nil)
 var _ desktop.ClipboardSharer = (*Session)(nil)
-var _ desktop.ClipboardConfirmer = (*Session)(nil)
-var _ desktop.ContextFileClipboard = (*Session)(nil)
 var _ desktop.TextureSource = (*Session)(nil)
 
 func (session *Session) NetworkRTT() (time.Duration, time.Time) {
@@ -319,7 +310,7 @@ func Open(ctx context.Context, dial desktop.Dialer, address string, opts desktop
 	// host does not share. These callbacks are gated as well: the channel starts
 	// enabled until Connect returns and the handler is set to the host's choice.
 	client.OnClipboardUpdate(func(hasText, _, hasFiles bool) {
-		if !session.beginRemoteCopy(hasText, hasFiles) {
+		if !session.clipboardShared() {
 			return
 		}
 		switch {
@@ -331,17 +322,41 @@ func Open(ctx context.Context, dial desktop.Dialer, address string, opts desktop
 			_ = client.RequestClipboard()
 		}
 	})
-	client.OnClipboardText(session.onClipboardText)
-	client.OnClipboardFiles(session.onClipboardFiles)
+	client.OnClipboardText(func(text string) {
+		session.mu.Lock()
+		if !session.sharing {
+			session.mu.Unlock()
+			return
+		}
+		session.remote, session.hasText = text, true
+		session.mu.Unlock()
+		session.wake()
+	})
+	client.OnClipboardFiles(func(files rdpcore.ClipboardFiles, err error) {
+		session.mu.Lock()
+		if !session.sharing {
+			session.mu.Unlock()
+			return
+		}
+		session.remoteFiles = desktop.ReceivedFiles{
+			Paths: files.Paths, Files: files.Files, Folders: files.Folders,
+			Bytes: files.Bytes, Skipped: files.Skipped, Err: err,
+		}
+		session.hasFiles = true
+		session.mu.Unlock()
+		session.wake()
+	})
 	client.OnClipboardFilesProgress(func(progress rdpcore.ClipboardFilesProgress) {
 		if !session.clipboardShared() {
 			return
 		}
 		session.onFilesProgress(progress)
 	})
-	client.OnClipboardFileList(session.onFileList)
-	client.OnReconnecting(func() {
-		session.beginRemoteCopy(false, false)
+	client.OnClipboardFileList(func(files []rdpcore.ClipboardFile, version uint64, err error) {
+		if !session.clipboardShared() {
+			return
+		}
+		session.onFileList(files, version, err)
 	})
 
 	// A reconnection, and a server redirection (GNOME Remote Desktop's remote
@@ -555,13 +570,11 @@ func (session *Session) finish(err error) {
 		err = nil
 	}
 	session.err = err
-	session.sharing = false
 	session.pointerKind = desktop.PointerSystem
 	session.pointerShape = desktop.PointerShape{}
 	session.pointerVersion++
 	close(session.done)
 	session.mu.Unlock()
-	session.beginRemoteCopy(false, false)
 	session.closeTransport()
 	session.wake()
 }
@@ -747,43 +760,6 @@ func (session *Session) Refresh(rect desktop.Rect) error {
 	return session.client.RefreshRect(rect.X, rect.Y, rect.Width, rect.Height)
 }
 
-// Each format list replaces the entire clipboard, including unconsumed files
-// and lists. A private format still supersedes the previous copy.
-func (session *Session) beginRemoteCopy(hasText, hasFiles bool) bool {
-	session.mu.Lock()
-	shared := session.sharing && !session.closed
-	queued := session.remoteFileList.Version
-	discard := session.remoteFiles.Discard
-	session.remote, session.hasText = "", false
-	session.remoteFiles, session.hasFiles = desktop.ReceivedFiles{}, false
-	session.remoteFileList, session.hasFileList = desktop.ClipboardFileList{}, false
-	session.awaitingText = shared && hasText && !hasFiles
-	session.awaitingFiles = shared && hasFiles
-	session.mu.Unlock()
-	if discard != nil {
-		discard()
-	}
-	// A list already taken by the window is released by its promise instead.
-	if queued != 0 {
-		session.client.ReleaseClipboardFileList(queued)
-	}
-	return shared
-}
-
-// The protocol rejects stale responses. Check again under the session lock in
-// case focus changed between decoding a response and invoking this callback.
-func (session *Session) onClipboardText(text string) {
-	session.mu.Lock()
-	if !session.sharing || !session.awaitingText {
-		session.mu.Unlock()
-		return
-	}
-	session.awaitingText = false
-	session.remote, session.hasText = text, true
-	session.mu.Unlock()
-	session.wake()
-}
-
 func (session *Session) RemoteClipboard() (string, bool) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -792,49 +768,13 @@ func (session *Session) RemoteClipboard() (string, bool) {
 	return text, ok
 }
 
-func (session *Session) onClipboardFiles(files rdpcore.ClipboardFiles, err error) {
-	session.mu.Lock()
-	generation, _ := session.client.ClipboardFileVersions()
-	if !session.awaitingFiles || files.Generation != generation {
-		session.mu.Unlock()
-		if files.Discard != nil {
-			files.Discard()
-		}
-		return
-	}
-	session.awaitingFiles = false
-	session.remoteFiles = desktop.ReceivedFiles{
-		Paths:   files.Paths,
-		Files:   files.Files,
-		Folders: files.Folders,
-		Bytes:   files.Bytes,
-		Skipped: files.Skipped,
-		Err:     err,
-		Discard: files.Discard,
-	}
-	session.remoteFilesGeneration = files.Generation
-	session.hasFiles = true
-	session.mu.Unlock()
-	session.wake()
-}
-
 // RemoteFiles returns the files the server's clipboard delivered since the
 // previous call (see desktop.FileReceiver).
 func (session *Session) RemoteFiles() (desktop.ReceivedFiles, bool) {
 	session.mu.Lock()
-	generation := session.remoteFilesGeneration
+	defer session.mu.Unlock()
 	files, ok := session.remoteFiles, session.hasFiles
 	session.remoteFiles, session.hasFiles = desktop.ReceivedFiles{}, false
-	session.mu.Unlock()
-	if ok {
-		current, _ := session.client.ClipboardFileVersions()
-		if current != generation {
-			if files.Discard != nil {
-				files.Discard()
-			}
-			return desktop.ReceivedFiles{}, false
-		}
-	}
 	return files, ok
 }
 
@@ -850,14 +790,6 @@ func (session *Session) onFileList(files []rdpcore.ClipboardFile, version uint64
 		list.Files = append(list.Files, desktop.FileListing{Name: file.Name, Size: size, Dir: file.Dir})
 	}
 	session.mu.Lock()
-	_, current := session.client.ClipboardFileVersions()
-	if !session.awaitingFiles || current != version {
-		session.mu.Unlock()
-		if version != 0 && current == version {
-			session.client.ReleaseClipboardFileList(version)
-		}
-		return
-	}
 	session.remoteFileList, session.hasFileList = list, true
 	session.mu.Unlock()
 	session.wake()
@@ -867,15 +799,9 @@ func (session *Session) onFileList(files []rdpcore.ClipboardFile, version uint64
 // call (see desktop.FileLister).
 func (session *Session) RemoteFileList() (desktop.ClipboardFileList, bool) {
 	session.mu.Lock()
+	defer session.mu.Unlock()
 	list, ok := session.remoteFileList, session.hasFileList
 	session.remoteFileList, session.hasFileList = desktop.ClipboardFileList{}, false
-	session.mu.Unlock()
-	if ok {
-		_, current := session.client.ClipboardFileVersions()
-		if current != list.Version {
-			return desktop.ClipboardFileList{}, false
-		}
-	}
 	return list, ok
 }
 
@@ -956,17 +882,10 @@ func (session *Session) SetClipboardImage(png []byte) error {
 // SetClipboardFiles offers files of this computer to the server's clipboard, as a
 // clipboard file transfer (see desktop.FileClipboard).
 func (session *Session) SetClipboardFiles(paths []string) (desktop.FileOffer, error) {
-	return session.SetClipboardFilesContext(context.Background(), paths)
-}
-
-func (session *Session) SetClipboardFilesContext(ctx context.Context, paths []string) (desktop.FileOffer, error) {
-	if err := ctx.Err(); err != nil {
-		return desktop.FileOffer{}, err
-	}
 	if !session.clipboardShared() {
 		return desktop.FileOffer{}, desktop.ErrClipboardOff
 	}
-	offer, err := session.client.SetClipboardFilesContext(ctx, paths)
+	offer, err := session.client.SetClipboardFiles(paths)
 	result := desktop.FileOffer{Files: offer.Files, Folders: offer.Folders, Bytes: offer.Bytes, Skipped: offer.Skipped, FirstSkipped: offer.FirstSkipped}
 	return result, translateClipboardError(err)
 }
@@ -976,32 +895,25 @@ func (session *Session) SetClipboardFilesContext(ctx context.Context, paths []st
 // drops what it held, so what the remote copied before is not delivered
 // afterwards.
 func (session *Session) SetClipboardSharing(shared bool) {
-	session.setClipboardSharing(shared, 0)
-}
-
-// PauseClipboardSharing lets the local file manager finish a promised paste
-// after it takes focus, without allowing new copies in either direction.
-func (session *Session) PauseClipboardSharing(version uint64) {
-	session.setClipboardSharing(false, version)
-}
-
-func (session *Session) setClipboardSharing(shared bool, promisedVersion uint64) {
 	session.mu.Lock()
 	session.sharing = shared
-	session.awaitingText, session.awaitingFiles = false, false
 	session.mu.Unlock()
-	if promisedVersion != 0 {
-		session.client.PauseClipboardSharing(promisedVersion)
-	} else {
-		session.client.SetClipboardEnabled(shared)
+	if !shared {
+		// Take the text this side last copied off the server's view before the
+		// channel stops, so a paste there cannot fetch it afterwards.
+		_ = session.client.SetClipboard("")
 	}
+	session.client.SetClipboardEnabled(shared)
 	if shared {
-		// Wait for the next remote copy. A speculative text request could
-		// replace a newer local copy with data from before sharing resumed.
+		// What the remote copied while the exchange was off is still on its
+		// clipboard; ask for its text now instead of waiting for the next copy.
+		_ = session.client.RequestClipboard()
 		return
 	}
-	session.beginRemoteCopy(false, false)
 	session.mu.Lock()
+	session.remote, session.hasText = "", false
+	session.remoteFiles, session.hasFiles = desktop.ReceivedFiles{}, false
+	session.remoteFileList, session.hasFileList = desktop.ClipboardFileList{}, false
 	session.receiving, session.isReceiving = desktop.FileProgress{}, false
 	session.mu.Unlock()
 }
@@ -1238,13 +1150,13 @@ func (session *Session) typeRune(r rune, down, repeat bool) error {
 }
 
 func (session *Session) SendText(text string) error {
-	// Reject an oversized paste before typing even its first character.
-	if utf8.RuneCountInString(text) > maxTyped {
-		return errors.New("rdp: text too long to type")
-	}
+	typed := 0
 	runes := []rune(text)
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
+		if typed++; typed > maxTyped {
+			return errors.New("rdp: text too long to type")
+		}
 		if r == '\r' {
 			if i+1 < len(runes) && runes[i+1] == '\n' {
 				continue
@@ -1276,15 +1188,7 @@ func (session *Session) SendText(text string) error {
 
 func (session *Session) ClipboardOfferStatus() desktop.ClipboardOfferStatus {
 	status := session.client.ClipboardOfferStatus()
-	return desktop.ClipboardOfferStatus{
-		Version: status.Version, Ready: status.Ready, Pending: status.Pending,
-		Accepted: status.Accepted, Rejected: status.Rejected,
-		Remote: status.Remote, RemoteVersion: status.RemoteVersion,
-	}
+	return desktop.ClipboardOfferStatus{Version: status.Version, Ready: status.Ready, Pending: status.Pending, Accepted: status.Accepted, Rejected: status.Rejected}
 }
 
-func (session *Session) InvalidateClipboardReads() {
-	// Clear the session first, before a protocol wake can deliver a fresh copy.
-	session.beginRemoteCopy(false, false)
-	session.client.InvalidateClipboardReads()
-}
+func (session *Session) InvalidateClipboardReads() { session.client.InvalidateClipboardReads() }

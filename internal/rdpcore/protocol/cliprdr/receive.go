@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf16"
 )
@@ -35,13 +34,9 @@ type RemoteFile struct {
 
 // RemoteFiles are the files the server copied, saved on this computer under Dir.
 type RemoteFiles struct {
-	Generation uint64
-	// Discard removes a download that could not be put on the clipboard.
-	// Its directory is chosen here, never inferred from the supplied paths.
-	Discard func()
-	Dir     string
-	Paths   []string // the top-level entries, to put on the local clipboard
-	Files   int
+	Dir   string
+	Paths []string // the top-level entries, to put on the local clipboard
+	Files int
 	// Folders counts the folders in the list, Bytes the bytes of the files.
 	Folders int
 	Bytes   uint64
@@ -98,8 +93,6 @@ func (h *Handler) RequestRemoteFiles() error { return h.requestRemoteFiles(false
 func (h *Handler) RequestRemoteFileList() error { return h.requestRemoteFiles(true) }
 
 func (h *Handler) requestRemoteFiles(listOnly bool) error {
-	h.requestMu.Lock()
-	defer h.requestMu.Unlock()
 	h.mu.Lock()
 	enabled, hasFiles, id := h.enabled, h.remoteHasFiles, h.remoteFileListID
 	canLock := h.serverCaps&CBCanLockClipData != 0
@@ -111,7 +104,7 @@ func (h *Handler) requestRemoteFiles(listOnly bool) error {
 			h.remoteLockNext++
 		}
 		lockID = h.remoteLockNext
-		newLock = true
+		h.remoteLockID, newLock = lockID, true
 	}
 	var request formatDataRequest
 	queued := false
@@ -126,26 +119,21 @@ func (h *Handler) requestRemoteFiles(listOnly bool) error {
 		return ErrFileClipUnsupported
 	}
 	if !queued {
+		if newLock {
+			h.forgetRemoteLock(lockID)
+		}
 		return nil
 	}
 	// Locking first makes the server keep this selection while the list and its
 	// files are read, even if the remote copies something else meanwhile.
 	if newLock {
-		// Only publish the lock after it has reached the wire. If sharing
-		// stopped during the write, this request is responsible for the
-		// matching unlock. The server must never see UNLOCK before LOCK.
-		err := h.sendFn(encodeLockClipData(CBLockClipData, lockID))
-		h.mu.Lock()
-		if err != nil || h.shareEpoch != request.generation {
+		if err := h.sendFn(encodeLockClipData(CBLockClipData, lockID)); err != nil {
+			h.mu.Lock()
 			h.removeDataRequestLocked(request.id)
 			h.mu.Unlock()
-			if err == nil {
-				h.unlockRemote(lockID)
-			}
+			h.forgetRemoteLock(lockID)
 			return err
 		}
-		h.remoteLockID = lockID
-		h.mu.Unlock()
 	}
 	if err := h.sendFn(encodeFormatDataRequest(id)); err != nil {
 		// The request was not sent, so no response will name it; leaving it
@@ -157,6 +145,16 @@ func (h *Handler) requestRemoteFiles(listOnly bool) error {
 		return err
 	}
 	return nil
+}
+
+// forgetRemoteLock drops the id without telling the server; the lock was never
+// sent, or its unlock is already on the way.
+func (h *Handler) forgetRemoteLock(id uint32) {
+	h.mu.Lock()
+	if h.remoteLockID == id {
+		h.remoteLockID = 0
+	}
+	h.mu.Unlock()
 }
 
 // releaseLazyLocked forgets the on-demand file list and returns the
@@ -180,7 +178,7 @@ func (h *Handler) releaseRemoteLockIfIdle(id uint32) {
 		return
 	}
 	h.mu.Lock()
-	release := h.remoteLockID == id && h.downloadClipID != id && h.lazyClipID != id
+	release := h.remoteLockID == id && h.downloadClipID != id
 	if release {
 		h.remoteLockID = 0
 	}
@@ -237,33 +235,26 @@ func (h *Handler) reportProgress(serial uint64, progress RemoteFilesProgress) {
 func (h *Handler) finishRemoteFiles(generation uint64, files RemoteFiles, err error) {
 	h.mu.Lock()
 	callback := h.onFilesData
-	stale := h.shareEpoch != generation
+	stale := h.downloadGeneration != generation
 	h.mu.Unlock()
-	if stale || callback == nil {
+	if stale {
 		// The remote clipboard changed while the files were being read. What
 		// arrived belongs to a selection that is no longer on the clipboard.
-		if files.Discard != nil {
-			files.Discard()
+		if files.Dir != "" {
+			_ = os.RemoveAll(files.Dir)
 		}
 		return
 	}
-	files.Generation = generation
-	callback(files, err)
-}
-
-// RemoteFileVersions lets the session validate a delivery under its own lock,
-// if another copy arrived between decoding the response and its callback.
-func (h *Handler) RemoteFileVersions() (generation, list uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.shareEpoch, h.lazyVersion
+	if callback != nil {
+		callback(files, err)
+	}
 }
 
 // startRemoteFiles saves the list on a goroutine of its own. A list arriving
 // meanwhile cancels it, so a stale download never replaces a newer clipboard.
 func (h *Handler) startRemoteFiles(files []RemoteFile, generation uint64, clipID uint32) {
 	h.mu.Lock()
-	if h.shareEpoch != generation {
+	if h.downloadGeneration != generation {
 		h.mu.Unlock()
 		return
 	}
@@ -296,7 +287,7 @@ func (h *Handler) receiveRemoteFiles(ctx context.Context, cancel context.CancelF
 	h.downloadMu.Lock()
 	defer h.downloadMu.Unlock()
 	h.mu.Lock()
-	current := h.shareEpoch == generation
+	current := h.downloadGeneration == generation
 	h.mu.Unlock()
 	if !current || ctx.Err() != nil {
 		return
@@ -306,10 +297,7 @@ func (h *Handler) receiveRemoteFiles(ctx context.Context, cancel context.CancelF
 		h.finishRemoteFiles(generation, RemoteFiles{}, fmt.Errorf("make a directory for the remote files: %w", err))
 		return
 	}
-	result := RemoteFiles{
-		Dir:     root,
-		Discard: sync.OnceFunc(func() { _ = os.RemoveAll(root) }),
-	}
+	result := RemoteFiles{Dir: root}
 	progress := RemoteFilesProgress{Active: true, HasTotal: true}
 	for _, entry := range files {
 		if entry.Dir {
@@ -390,7 +378,7 @@ func (h *Handler) receiveRemoteFiles(ctx context.Context, cancel context.CancelF
 func (h *Handler) generationChanged(generation uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.shareEpoch != generation
+	return h.downloadGeneration != generation
 }
 
 // finishDownload unlocks the remote data this download read, unless a newer
@@ -426,7 +414,7 @@ var errFileListGone = errors.New("the remote file list is no longer on the clipb
 // must keep reading.
 func (h *Handler) startRemoteFileList(files []RemoteFile, generation uint64, clipID uint32) {
 	h.mu.Lock()
-	if h.shareEpoch != generation {
+	if h.downloadGeneration != generation {
 		h.mu.Unlock()
 		h.releaseRemoteLockIfIdle(clipID)
 		return
@@ -439,7 +427,8 @@ func (h *Handler) startRemoteFileList(files []RemoteFile, generation uint64, cli
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	old := h.lazyCancel
-	version := nextClipboardVersion.Add(1)
+	h.lazySerial++
+	version := h.lazySerial
 	h.lazyCancel, h.lazyContext, h.lazyVersion = cancel, ctx, version
 	h.mu.Unlock()
 	if old != nil {
@@ -463,14 +452,14 @@ func (h *Handler) prepareRemoteFileList(ctx context.Context, version uint64, gen
 			err = fmt.Errorf("a file size of %d bytes", len(data))
 		}
 		if err != nil {
-			h.finishRemoteFileList(generation, version, err)
+			h.reportFileListError(version, err)
 			return
 		}
 		files[index].Size = binary.LittleEndian.Uint64(data)
 		files[index].HasSize = true
 	}
 	h.mu.Lock()
-	current := h.lazyVersion == version && h.shareEpoch == generation
+	current := h.lazyVersion == version && h.downloadGeneration == generation
 	if current {
 		h.lazyFiles, h.lazyClipID, h.lazyActive = files, clipID, true
 	}
@@ -483,12 +472,8 @@ func (h *Handler) prepareRemoteFileList(ctx context.Context, version uint64, gen
 
 // finishRemoteFileList releases the server's data and tells the caller why the
 // list could not be read, when the caller is still waiting for it.
-func (h *Handler) finishRemoteFileList(generation, version uint64, err error) {
+func (h *Handler) finishRemoteFileList(err error) {
 	h.mu.Lock()
-	if h.shareEpoch != generation || version != 0 && h.lazyVersion != version {
-		h.mu.Unlock()
-		return
-	}
 	callback := h.onFileList
 	cancel := h.lazyCancel
 	h.lazyCancel, h.lazyContext = nil, nil
@@ -504,6 +489,18 @@ func (h *Handler) finishRemoteFileList(generation, version uint64, err error) {
 	if callback != nil {
 		callback(nil, 0, err)
 	}
+}
+
+// reportFileListError is finishRemoteFileList for the list with version, which
+// a newer clipboard may already have released.
+func (h *Handler) reportFileListError(version uint64, err error) {
+	h.mu.Lock()
+	waiting := h.lazyVersion == version
+	h.mu.Unlock()
+	if !waiting {
+		return
+	}
+	h.finishRemoteFileList(err)
 }
 
 // ReadRemoteFileRange reads length bytes at offset of the file at index of the
@@ -569,15 +566,11 @@ func (h *Handler) ReleaseRemoteFileList(version uint64) {
 // staging directory and arrives through OnRemoteFiles like any download.
 func (h *Handler) DownloadRemoteFiles(version uint64) error {
 	h.mu.Lock()
-	if !h.enabled {
-		h.mu.Unlock()
-		return ErrClipboardDisabled
-	}
 	if h.lazyVersion != version || !h.lazyActive || len(h.lazyFiles) == 0 {
 		h.mu.Unlock()
 		return errFileListGone
 	}
-	files, clipID, generation, cancel := h.lazyFiles, h.lazyClipID, h.shareEpoch, h.lazyCancel
+	files, clipID, generation, cancel := h.lazyFiles, h.lazyClipID, h.downloadGeneration, h.lazyCancel
 	h.lazyCancel, h.lazyContext = nil, nil
 	h.lazyFiles, h.lazyClipID, h.lazyVersion, h.lazyActive = nil, 0, 0, false
 	h.mu.Unlock()

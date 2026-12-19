@@ -147,16 +147,14 @@ func TestAssistantTypePacesAcrossLines(t *testing.T) {
 	}
 }
 
-// With sharing off, Paste uses the remote clipboard. Explicit typing and login
-// passwords use Unicode character input so the remote layout cannot alter them.
+// With sharing off, Paste uses the remote clipboard. Login passwords still
+// use Unicode character input so the remote layout cannot alter them.
 func TestPasteAndLoginPasswordKeepCharacterInput(t *testing.T) {
 	const text = "Pässwörd 中文 € @!"
 	remote := &typingDesktop{}
-	state, session := fileDesktopState(t, remote, false, Options{
-		ClipboardText:  func() (string, error) { return text, nil },
-		ClipboardFiles: func() ([]string, error) { return nil, app.ErrNoFiles },
-	})
-	state.pasteDesktop(session.desk, app.TextEvent{Kind: app.TextPaste, Text: text})
+	view := &desktopView{session: remote, clipboard: false}
+	state := &State{}
+	state.pasteDesktop(view, app.TextEvent{Kind: app.TextPaste, Text: text})
 	if len(remote.texts) != 0 {
 		t.Fatal("sharing-off paste sent local clipboard text")
 	}
@@ -164,14 +162,8 @@ func TestPasteAndLoginPasswordKeepCharacterInput(t *testing.T) {
 		t.Fatal("sharing-off paste did not invoke remote paste")
 	}
 
-	remote.keys = nil
-	state.typeDesktopClipboard(session)
-	if !reflect.DeepEqual(remote.texts, []string{text}) || len(remote.keys) != 0 {
-		t.Errorf("explicit typing sent text %q, keys %+v, want only %q", remote.texts, remote.keys, text)
-	}
-
 	remote = &typingDesktop{accountUser: "Administrator", accountPassword: text}
-	view := &desktopView{session: remote, account: remote}
+	view = &desktopView{session: remote, account: remote}
 	view.typeLoginPassword()
 	if !reflect.DeepEqual(remote.texts, []string{text}) {
 		t.Errorf("login password sent text %q, want %q", remote.texts, text)

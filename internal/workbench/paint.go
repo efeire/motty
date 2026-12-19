@@ -807,6 +807,11 @@ func (state *State) WindowConfig(base app.Config) app.Config {
 		state.setMenuBarTerminalInput(false)
 		state.menuBarInactive = true
 		state.windowInactive = true
+		for i := range state.sessions {
+			if view := state.sessions[i].desk; view != nil {
+				state.syncDesktopSharing(view)
+			}
+		}
 		state.syncTerminalFocus()
 		state.discardBlurredStartupText(gfx.ID{})
 		if deactivate != nil {
@@ -3918,8 +3923,6 @@ func (state *State) declareDialogs() {
 		state.declareLocalStartupCommandDialog()
 	case modalDesktopResolution:
 		state.declareDesktopResolutionDialog()
-	case modalDesktopTyping:
-		state.declareDesktopTypingDialog()
 	case modalAIRename:
 		state.declareAIRenameDialog()
 	case modalHostImportResult:

@@ -9,11 +9,9 @@ package cliprdr
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"motty/internal/rdpcore/util"
@@ -230,21 +228,15 @@ type Handler struct {
 	// every CB_FORMAT_LIST are encoded and sent under it, so the server sees
 	// the capabilities first and the lists in the order the clipboard changed.
 	// It is taken before mu and is held while those PDUs are sent.
-	offerMu sync.Mutex
-	// Serialize format data requests in the same order as their response slots.
-	requestMu           sync.Mutex
-	closed              bool
-	cancelScan          context.CancelFunc
-	shareEpoch          uint64 // the same generation gates format requests, file reads and offers
-	offerVersion        uint64
-	remoteOwner         bool
-	remoteVersion       uint64
-	copiedWhileDisabled bool
-	offerPending        bool
-	offerAccepted       bool
-	offerRejected       bool
-	offerQueue          []uint64
-	onOfferChanged      func()
+	offerMu        sync.Mutex
+	shareEpoch     uint64
+	offerVersion   uint64
+	offerPending   bool
+	offerAccepted  bool
+	offerRejected  bool
+	offerQueue     []uint64
+	offerDesynced  bool
+	onOfferChanged func()
 
 	mu                 sync.Mutex
 	serverCaps         uint32                   // generalFlags from server
@@ -255,6 +247,7 @@ type Handler struct {
 	localImage         []byte                   // current local clipboard image (PNG-encoded)
 	files              *fileSnapshot            // the files copied on this computer, when the clipboard holds them
 	locked             map[uint32]*fileSnapshot // lists the server holds locked, by clipDataId
+	remoteFormats      []FormatListEntry        // last format list from server
 	remoteFileListID   uint32                   // the server's FileGroupDescriptorW format, 0 when it offered none
 	remoteContentsID   uint32                   // the server's FileContents format
 	remoteHasFiles     bool
@@ -267,23 +260,24 @@ type Handler struct {
 	// none. The server answers in order, so the oldest outstanding request is
 	// the one a response belongs to. pendingData holds them in that order; the
 	// four pending* fields mirror its head for the rest of this file.
-	pendingData       []formatDataRequest
-	pendingNextID     uint64
-	pendingReq        bool
-	pendingFormat     uint32
-	pendingFiles      bool
-	pendingGeneration uint64
-	onRemoteCopy      func(hasText, hasImage, hasFiles bool)
-	onTextData        func(text string)
-	onImageData       func(pngData []byte)
-	onFilesData       func(RemoteFiles, error)
-	onFilesProgress   func(RemoteFilesProgress)
-	fileResponses     chan fileContentsResponse
-	fileStream        uint32 // last streamId used for a file contents request; guarded by downloadMu
-	downloadSerial    uint64 // identifies the newest download; guarded by mu
-	downloadClipID    uint32 // the lock the newest download reads; guarded by mu
-	downloadMu        sync.Mutex
-	downloadCancel    context.CancelFunc
+	pendingData        []formatDataRequest
+	pendingNextID      uint64
+	pendingReq         bool
+	pendingFormat      uint32
+	pendingFiles       bool
+	pendingGeneration  uint64
+	onRemoteCopy       func(hasText, hasImage, hasFiles bool)
+	onTextData         func(text string)
+	onImageData        func(pngData []byte)
+	onFilesData        func(RemoteFiles, error)
+	onFilesProgress    func(RemoteFilesProgress)
+	fileResponses      chan fileContentsResponse
+	fileStream         uint32 // last streamId used for a file contents request; guarded by downloadMu
+	downloadSerial     uint64 // identifies the newest download; guarded by mu
+	downloadClipID     uint32 // the lock the newest download reads; guarded by mu
+	downloadMu         sync.Mutex
+	downloadCancel     context.CancelFunc
+	downloadGeneration uint64
 	// The file list a caller reads on demand, for a local clipboard that
 	// promises it: the server's list, the lock that keeps its data readable,
 	// and the cancellation of a read in flight. lazyMu serializes the contents
@@ -295,6 +289,7 @@ type Handler struct {
 	lazyActive  bool
 	lazyCancel  context.CancelFunc
 	lazyContext context.Context
+	lazySerial  uint64
 	onFileList  func(files []RemoteFile, version uint64, err error)
 }
 
@@ -303,6 +298,7 @@ type Handler struct {
 // the remote clipboard it belongs to, so a response to a list that has since
 // changed is dropped instead of being applied to the newer clipboard.
 type formatDataRequest struct {
+	epoch      uint64
 	id         uint64
 	format     uint32
 	files      bool
@@ -360,8 +356,8 @@ func (h *Handler) enqueueDataRequestLocked(format uint32, files, listOnly bool, 
 	}
 	h.pendingNextID++
 	request := formatDataRequest{
-		id: h.pendingNextID, format: format, files: files, listOnly: listOnly,
-		clipID: clipID, generation: h.shareEpoch, sent: now,
+		epoch: h.shareEpoch, id: h.pendingNextID, format: format, files: files, listOnly: listOnly,
+		clipID: clipID, generation: h.downloadGeneration, sent: now,
 	}
 	h.pendingData = append(h.pendingData, request)
 	h.syncPendingLocked()
@@ -397,96 +393,51 @@ func (h *Handler) popDataRequestLocked() (formatDataRequest, bool) {
 	return request, true
 }
 
-// A stale window callback must never match the next connection's first copy.
-var nextClipboardVersion atomic.Uint64
-
-// invalidateLocked supersedes pending transfers without forgetting response
-// slots. A file list already promised to the OS stays readable until released
-// unless the server replaces that list or the channel stops sharing.
-// Send the returned unlock only after releasing mu.
-func (h *Handler) invalidateLocked(releasePromises bool) uint32 {
-	h.shareEpoch = nextClipboardVersion.Add(1)
-	if h.cancelScan != nil {
-		h.cancelScan()
-		h.cancelScan = nil
+// SetEnabled toggles clipboard forwarding at runtime. When disabled the
+// handler still ACKs format lists and rejects data requests (keeping the
+// protocol valid) but suppresses all callbacks and outbound clipboard data.
+// When re-enabled after being disabled, a fresh CB_FORMAT_LIST is sent to
+// re-announce available formats.
+func (h *Handler) SetEnabled(enabled bool) {
+	h.mu.Lock()
+	was := h.enabled
+	h.enabled = enabled
+	if !enabled {
+		h.shareEpoch++
+		h.offerVersion++
+		h.offerAccepted, h.offerRejected = false, false
 	}
-	h.remoteOwner, h.remoteHasFiles = false, false
-	h.offerVersion = 0
-	h.offerPending, h.offerAccepted, h.offerRejected = false, false, false
-	h.localText, h.localImage = "", nil
-	h.dropFilesLocked()
-	if h.downloadCancel != nil {
-		h.downloadCancel()
+	var cancel context.CancelFunc
+	var unlock uint32
+	if !enabled {
+		h.dropFilesLocked()
+		h.downloadGeneration++
+		cancel = h.downloadCancel
 		h.downloadCancel = nil
+		lazyCancel, lazyClipID := h.releaseLazyLocked()
+		if lazyCancel != nil {
+			defer lazyCancel()
+		}
+		if lazyClipID != 0 {
+			defer h.sendResponse(encodeLockClipData(CBUnlockClipData, lazyClipID))
+		}
+		unlock = h.takeRemoteLockLocked()
+		// Responses to requests sent while sharing was on are not this side's
+		// clipboard any more; re-enabling starts with a fresh format list.
+		// Keep response slots: the wire response has no request ID.
+		h.syncPendingLocked()
 	}
-	if !releasePromises && h.lazyActive {
-		return 0
-	}
-	cancel, lockID := h.releaseLazyLocked()
+	ready := h.ready
+	h.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if lockID != 0 {
-		return lockID
+	if unlock != 0 {
+		h.sendResponse(encodeLockClipData(CBUnlockClipData, unlock))
 	}
-	return h.takeRemoteLockLocked()
-}
-
-func (h *Handler) unlockRemote(id uint32) {
-	if id != 0 {
-		h.sendResponse(encodeLockClipData(CBUnlockClipData, id))
+	if enabled && !was && ready {
+		h.sendFormatList()
 	}
-}
-
-// SetEnabled toggles clipboard forwarding at runtime. The handler still
-// acknowledges format lists and rejects data requests while disabled.
-func (h *Handler) SetEnabled(enabled bool) {
-	h.setEnabled(enabled, 0)
-}
-
-// Pause stops clipboard exchange while the desktop is in the background.
-// Only the exact file list already promised to the local OS stays readable.
-func (h *Handler) Pause(version uint64) {
-	h.setEnabled(false, version)
-}
-
-func (h *Handler) setEnabled(enabled bool, promisedVersion uint64) {
-	h.offerMu.Lock()
-	h.mu.Lock()
-	keepPromise := promisedVersion != 0 && h.lazyActive && h.lazyVersion == promisedVersion
-	// Turning sharing off after a pause must still release the retained list.
-	releasePromise := !enabled && h.lazyActive && !keepPromise
-	if h.closed || (h.enabled == enabled && !releasePromise) {
-		h.mu.Unlock()
-		h.offerMu.Unlock()
-		return
-	}
-	// Withdraw only our own list. A server-owned clipboard, including a
-	// screenshot, must survive a brief loss of keyboard focus.
-	if enabled && h.copiedWhileDisabled {
-		h.copiedWhileDisabled = false
-		h.remoteOwner = true
-		h.remoteVersion = nextClipboardVersion.Add(1)
-	}
-	announce := h.ready && !h.remoteOwner && (enabled || h.offerVersion != 0)
-	h.enabled = enabled
-	var unlock uint32
-	if !enabled {
-		remote := h.remoteOwner
-		unlock = h.invalidateLocked(!keepPromise)
-		h.remoteOwner = remote
-		clear(h.locked)
-	}
-	if announce {
-		if err := h.announceLocked(); err != nil {
-			h.log.LogAttrs(context.Background(), slog.LevelError, "failed to send format list", slog.Any("error", err))
-		}
-	} else {
-		h.mu.Unlock()
-	}
-	h.offerMu.Unlock()
-	h.unlockRemote(unlock)
-	h.notifyOfferChanged()
 }
 
 // Enabled returns the current enabled state.
@@ -533,11 +484,28 @@ func (h *Handler) OnImageData(fn func(pngData []byte)) {
 // not used afterwards.
 func (h *Handler) Close() {
 	h.mu.Lock()
-	h.enabled, h.ready, h.closed = false, false, true
-	unlock := h.invalidateLocked(true)
+	h.enabled, h.ready = false, false
+	h.dropFilesLocked()
 	clear(h.locked)
+	h.downloadGeneration++
+	cancel := h.downloadCancel
+	h.downloadCancel = nil
+	lazyCancel, lazyClipID := h.releaseLazyLocked()
+	unlock := h.takeRemoteLockLocked()
 	h.mu.Unlock()
-	h.unlockRemote(unlock)
+	if lazyCancel != nil {
+		lazyCancel()
+	}
+	if lazyClipID != 0 && lazyClipID != unlock {
+		h.sendResponse(encodeLockClipData(CBUnlockClipData, lazyClipID))
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if unlock != 0 {
+		// Best effort: the connection may already be closing.
+		h.sendFn(encodeLockClipData(CBUnlockClipData, unlock))
+	}
 }
 
 // takeRemoteLockLocked forgets the remote clipboard data this side locked and
@@ -602,7 +570,6 @@ func (h *Handler) handleCaps(payload []byte) {
 const clientCaps = CBUseLongFormatNames | CBStreamFileclipEnabled | CBFileclipNoFilePaths | CBCanLockClipData | CBHugeFileSupportEnabled
 
 func (h *Handler) handleMonitorReady() {
-	defer h.notifyOfferChanged()
 	h.offerMu.Lock()
 	defer h.offerMu.Unlock()
 	h.mu.Lock()
@@ -628,12 +595,11 @@ func (h *Handler) handleMonitorReady() {
 	// The initial format list announces what was copied before the channel
 	// was ready, so nothing copied during the handshake is lost.
 	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return
-	}
 	h.ready = true
-	if err := h.announceLocked(); err != nil {
+	fmtList := h.encodeFormatListLocked(h.advertisedFormatsLocked())
+	h.mu.Unlock()
+	h.log.LogAttrs(context.Background(), slog.LevelDebug, "sending format list", slog.Int("bytes", len(fmtList)))
+	if err := h.sendOffer(fmtList); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "failed to send format list", slog.Any("error", err))
 	}
 }
@@ -659,46 +625,42 @@ func (h *Handler) advertisedFormatsLocked() []FormatListEntry {
 	return formats
 }
 
-// announceLocked takes ownership of mu and releases it before sending.
-// The caller holds offerMu to keep the queue in the same order as the wire.
-func (h *Handler) announceLocked() error {
-	if !h.ready {
-		// A copy made before the handshake already owns its version. The
-		// monitor-ready announcement sends that same copy number.
+// sendFormatList announces what the clipboard holds now, once the channel is
+// ready; before that the handshake's initial list carries it.
+func (h *Handler) sendFormatList() {
+	h.offerMu.Lock()
+	defer h.offerMu.Unlock()
+	h.mu.Lock()
+	if !h.ready || !h.enabled {
 		h.mu.Unlock()
-		return nil
+		return
 	}
-	// Responses carry no IDs. Never send an untracked list on overflow.
-	const maxPendingOffers = 64
-	if len(h.offerQueue) >= maxPendingOffers {
-		h.offerPending, h.offerAccepted, h.offerRejected = false, false, true
-		h.mu.Unlock()
-		return errors.New("cliprdr: too many unanswered format lists")
-	}
-	version := h.offerVersion
-	h.offerQueue = append(h.offerQueue, version) // zero reserves an empty list's reply
-	formats := h.advertisedFormatsLocked()
-	var pdu []byte
-	if h.useLongFormatNames {
-		pdu = encodeFormatListLong(formats)
-	} else {
-		pdu = encodeFormatListShort(formats)
-	}
+	fmtList := h.encodeFormatListLocked(h.advertisedFormatsLocked())
 	h.mu.Unlock()
-	if err := h.sendFn(pdu); err != nil {
-		h.mu.Lock()
-		// A concurrent reply may have consumed earlier slots, but no sender
-		// can append a new one until this write returns.
-		if n := len(h.offerQueue); n != 0 {
-			h.offerQueue = h.offerQueue[:n-1]
-		}
-		if version != 0 && h.offerVersion == version {
-			h.offerPending, h.offerAccepted, h.offerRejected = false, false, true
-		}
-		h.mu.Unlock()
-		return err
+	h.log.LogAttrs(context.Background(), slog.LevelDebug, "sending format list", slog.Int("bytes", len(fmtList)))
+	if err := h.sendOffer(fmtList); err != nil {
+		h.log.LogAttrs(context.Background(), slog.LevelError, "failed to send format list", slog.Any("error", err))
 	}
-	return nil
+}
+
+// encodeFormatListLocked encodes using long or short format names based on negotiation.
+func (h *Handler) encodeFormatListLocked(formats []FormatListEntry) []byte {
+	h.offerVersion++
+	h.offerAccepted, h.offerRejected = false, false
+	if len(h.offerQueue) >= 64 {
+		h.offerDesynced = true
+	}
+	if !h.offerDesynced {
+		h.offerPending = true
+		h.offerQueue = append(h.offerQueue, h.offerVersion)
+	} else {
+		h.offerRejected = true
+	}
+
+	if h.useLongFormatNames {
+		return encodeFormatListLong(formats)
+	}
+	return encodeFormatListShort(formats)
 }
 
 // decodeFormatListLocked decodes using long or short format names based on negotiation.
@@ -711,52 +673,43 @@ func (h *Handler) decodeFormatListLocked(payload []byte) []FormatListEntry {
 
 func (h *Handler) handleFormatList(payload []byte) {
 	h.mu.Lock()
-	formats := h.decodeFormatListLocked(payload)
-	nonempty := false
-	for _, format := range formats {
-		if format.FormatID != 0 {
-			nonempty = true
-			break
-		}
-	}
-	// An empty handshake list can cross the first local copy. Acknowledge
-	// it without invalidating the local offer or directory scan.
-	if !h.enabled || (!nonempty && (h.offerVersion != 0 || h.cancelScan != nil)) {
-		// Only the last list matters on resume. An empty list clears both
-		// a copy made while disabled and ownership retained across a pause.
-		if !h.enabled {
-			h.copiedWhileDisabled = nonempty
-			if !nonempty {
-				h.remoteOwner = false
-			}
-		}
-		// Without a server lock, an index would now address a different
-		// clipboard. A locked list keeps referring to its original files.
-		if !h.enabled && h.lazyActive && h.lazyClipID == 0 {
-			cancel, _ := h.releaseLazyLocked()
-			if cancel != nil {
-				cancel()
-			}
-		}
-		h.mu.Unlock()
-		h.sendResponse(encodePDU(CBFormatListResponse, CBResponseOK, nil))
-		return
-	}
-	unlock := h.invalidateLocked(true)
-	epoch := h.shareEpoch
-	if nonempty {
-		h.remoteOwner = true
-		h.remoteVersion = epoch
-	}
+	h.shareEpoch++
+	h.offerVersion++
+	h.offerPending, h.offerAccepted, h.offerRejected = false, false, false
+	h.remoteFormats = h.decodeFormatListLocked(payload)
+	formats := h.remoteFormats
+	enabled := h.enabled
 	callback := h.onRemoteCopy
+	// The server's clipboard changed: a file list being read is now stale.
+	cancel := h.downloadCancel
+	h.downloadGeneration++
+	lazyCancel, lazyClipID := h.releaseLazyLocked()
+	unlock := h.takeRemoteLockLocked()
 	h.mu.Unlock()
-	h.unlockRemote(unlock)
-	h.notifyOfferChanged()
+	if cancel != nil {
+		cancel()
+	}
+	if lazyCancel != nil {
+		lazyCancel()
+	}
+	if lazyClipID != 0 && lazyClipID != unlock {
+		h.sendResponse(encodeLockClipData(CBUnlockClipData, lazyClipID))
+	}
+	if unlock != 0 {
+		// The list this side locked may still be read from, but the remote
+		// clipboard is now something else; release it.
+		h.sendResponse(encodeLockClipData(CBUnlockClipData, unlock))
+	}
 	h.log.LogAttrs(context.Background(), slog.LevelDebug, "server format list", slog.Int("formats", len(formats)))
 
 	// Always ACK the format list to keep the protocol valid.
 	if err := h.sendFn(encodePDU(CBFormatListResponse, CBResponseOK, nil)); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "failed to send format list response", slog.Any("error", err))
+		return
+	}
+
+	// Suppress callback when disabled.
+	if !enabled {
 		return
 	}
 
@@ -778,10 +731,6 @@ func (h *Handler) handleFormatList(payload []byte) {
 	}
 	hasFiles = fileListID != 0 && contentsID != 0
 	h.mu.Lock()
-	if epoch != h.shareEpoch {
-		h.mu.Unlock()
-		return
-	}
 	h.remoteFileListID, h.remoteContentsID, h.remoteHasFiles = fileListID, contentsID, hasFiles
 	h.mu.Unlock()
 	if callback != nil {
@@ -794,9 +743,9 @@ func (h *Handler) handleFormatListResponse(flags uint16) {
 	if len(h.offerQueue) > 0 {
 		version := h.offerQueue[0]
 		h.offerQueue = h.offerQueue[1:]
-		if version != 0 && version == h.offerVersion {
+		if version == h.offerVersion && !h.offerDesynced {
 			h.offerPending = false
-			h.offerAccepted = flags&CBResponseOK != 0 && flags&CBResponseFail == 0
+			h.offerAccepted = flags&CBResponseOK != 0
 			h.offerRejected = !h.offerAccepted
 		}
 	}
@@ -863,7 +812,7 @@ func (h *Handler) handleFormatDataResponse(flags uint16, payload []byte) {
 	h.mu.Lock()
 	request, pending := h.popDataRequestLocked()
 	enabled, onImage, onText := h.enabled, h.onImageData, h.onTextData
-	stale := time.Since(request.sent) > formatDataTimeout || request.generation != h.shareEpoch
+	stale := time.Since(request.sent) > formatDataTimeout || request.epoch != h.shareEpoch || request.files && request.generation != h.downloadGeneration
 	h.mu.Unlock()
 
 	if !pending {
@@ -871,9 +820,6 @@ func (h *Handler) handleFormatDataResponse(flags uint16, payload []byte) {
 		return
 	}
 	if stale {
-		if request.files {
-			h.releaseRemoteLockIfIdle(request.clipID)
-		}
 		h.log.LogAttrs(context.Background(), slog.LevelDebug, "stale file list response dropped")
 		return
 	}
@@ -882,7 +828,7 @@ func (h *Handler) handleFormatDataResponse(flags uint16, payload []byte) {
 		if request.files {
 			h.releaseRemoteLockIfIdle(request.clipID)
 			if request.listOnly {
-				h.finishRemoteFileList(request.generation, 0, errFileListRefused)
+				h.finishRemoteFileList(errFileListRefused)
 			} else {
 				h.finishRemoteFiles(request.generation, RemoteFiles{}, errFileListRefused)
 			}
@@ -901,7 +847,7 @@ func (h *Handler) handleFormatDataResponse(flags uint16, payload []byte) {
 			h.log.LogAttrs(context.Background(), slog.LevelWarn, "server file list refused", slog.Any("error", err))
 			h.releaseRemoteLockIfIdle(request.clipID)
 			if request.listOnly {
-				h.finishRemoteFileList(request.generation, 0, err)
+				h.finishRemoteFileList(err)
 			} else {
 				h.finishRemoteFiles(request.generation, RemoteFiles{}, err)
 			}
@@ -923,13 +869,13 @@ func (h *Handler) handleFormatDataResponse(flags uint16, payload []byte) {
 			return
 		}
 		h.log.LogAttrs(context.Background(), slog.LevelDebug, "received image", slog.Int("pngBytes", len(pngData)))
-		if onImage != nil && !h.generationChanged(request.generation) {
+		if onImage != nil {
 			onImage(pngData)
 		}
 	default:
 		text := textFromWire(payload)
 		h.log.LogAttrs(context.Background(), slog.LevelDebug, "received text", slog.Int("chars", len(text)))
-		if onText != nil && !h.generationChanged(request.generation) {
+		if onText != nil {
 			onText(text)
 		}
 	}
@@ -939,19 +885,6 @@ func (h *Handler) handleFormatDataResponse(flags uint16, payload []byte) {
 // tells the server. A picture it held before is no longer what was copied, so it
 // is dropped rather than left for the server to paste.
 func (h *Handler) SetLocalClipboard(text string) error {
-	return h.setLocalContent(text, nil)
-}
-
-// SetLocalImage replaces what this side's clipboard holds with a picture
-// (PNG-encoded, announced as CF_DIB) and tells the server. The text it held
-// before is no longer what was copied, so it is dropped rather than left for the
-// server to paste.
-func (h *Handler) SetLocalImage(pngData []byte) error {
-	return h.setLocalContent("", pngData)
-}
-
-func (h *Handler) setLocalContent(text string, pngData []byte) error {
-	defer h.notifyOfferChanged()
 	h.offerMu.Lock()
 	defer h.offerMu.Unlock()
 	h.mu.Lock()
@@ -959,21 +892,49 @@ func (h *Handler) setLocalContent(text string, pngData []byte) error {
 		h.mu.Unlock()
 		return nil
 	}
-	unlock := h.invalidateLocked(false)
-	defer h.unlockRemote(unlock)
-	h.localText, h.localImage = text, pngData
-	if text != "" || len(pngData) > 0 {
-		h.offerVersion = h.shareEpoch
-		h.offerPending = true
+	h.shareEpoch++
+	h.localText = text
+	h.localImage = nil
+	h.dropFilesLocked()
+	if !h.ready {
+		// Held for the initial format list the handshake sends.
+		h.mu.Unlock()
+		return nil
 	}
-	return h.announceLocked()
+	pdu := h.encodeFormatListLocked(h.advertisedFormatsLocked())
+	h.mu.Unlock()
+	return h.sendOffer(pdu)
+}
+
+// SetLocalImage replaces what this side's clipboard holds with a picture
+// (PNG-encoded, announced as CF_DIB) and tells the server. The text it held
+// before is no longer what was copied, so it is dropped rather than left for the
+// server to paste.
+func (h *Handler) SetLocalImage(pngData []byte) error {
+	h.offerMu.Lock()
+	defer h.offerMu.Unlock()
+	h.mu.Lock()
+	if !h.enabled {
+		h.mu.Unlock()
+		return nil
+	}
+	h.shareEpoch++
+	h.localImage = pngData
+	h.localText = ""
+	h.dropFilesLocked()
+	if !h.ready {
+		// Held for the initial format list the handshake sends.
+		h.mu.Unlock()
+		return nil
+	}
+	pdu := h.encodeFormatListLocked(h.advertisedFormatsLocked())
+	h.mu.Unlock()
+	return h.sendOffer(pdu)
 }
 
 // RequestRemoteText sends a CB_FORMAT_DATA_REQUEST for CF_UNICODETEXT.
 // The result is delivered asynchronously via the OnTextData callback.
 func (h *Handler) RequestRemoteText() error {
-	h.requestMu.Lock()
-	defer h.requestMu.Unlock()
 	h.mu.Lock()
 	if !h.enabled {
 		h.mu.Unlock()
@@ -997,8 +958,6 @@ func (h *Handler) RequestRemoteText() error {
 // The result is delivered asynchronously via the OnImageData callback
 // after DIB→PNG conversion.
 func (h *Handler) RequestRemoteImage() error {
-	h.requestMu.Lock()
-	defer h.requestMu.Unlock()
 	h.mu.Lock()
 	if !h.enabled {
 		h.mu.Unlock()
@@ -1023,43 +982,25 @@ func (h *Handler) RequestRemoteImage() error {
 type OfferStatus struct {
 	Version                            uint64
 	Ready, Pending, Accepted, Rejected bool
-	Remote                             bool
-	RemoteVersion                      uint64
 }
 
 func (h *Handler) OfferStatus() OfferStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return OfferStatus{
-		Version: h.offerVersion, Ready: h.enabled && h.ready, Pending: h.offerPending,
-		Accepted: h.enabled && h.ready && h.offerAccepted, Rejected: h.offerRejected,
-		Remote: h.remoteOwner, RemoteVersion: h.remoteVersion,
-	}
+	return OfferStatus{Version: h.offerVersion, Ready: h.enabled && h.ready, Pending: h.offerPending, Accepted: h.enabled && h.ready && h.offerAccepted, Rejected: h.offerRejected}
 }
+func (h *Handler) OnOfferChanged(fn func()) { h.mu.Lock(); h.onOfferChanged = fn; h.mu.Unlock() }
 
-func (h *Handler) OnOfferChanged(fn func()) {
-	h.mu.Lock()
-	h.onOfferChanged = fn
-	h.mu.Unlock()
-}
-
-func (h *Handler) notifyOfferChanged() {
-	h.mu.Lock()
-	changed := h.onOfferChanged
-	h.mu.Unlock()
-	if changed != nil {
-		changed()
+// sendOffer fails closed when sending the announcement fails.
+func (h *Handler) sendOffer(pdu []byte) error {
+	err := h.sendFn(pdu)
+	if err != nil {
+		h.mu.Lock()
+		h.offerAccepted, h.offerRejected = false, true
+		h.mu.Unlock()
 	}
+	return err
 }
 
 // InvalidateReads discards responses to copies that predate a local change.
-func (h *Handler) InvalidateReads() {
-	h.mu.Lock()
-	changed := h.offerVersion != 0 || h.remoteOwner
-	unlock := h.invalidateLocked(false)
-	h.mu.Unlock()
-	h.unlockRemote(unlock)
-	if changed {
-		h.notifyOfferChanged()
-	}
-}
+func (h *Handler) InvalidateReads() { h.mu.Lock(); h.shareEpoch++; h.mu.Unlock() }

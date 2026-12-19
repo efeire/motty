@@ -2569,9 +2569,6 @@ func (state *State) syncTerminalFocus() {
 	}
 	for i := range state.sessions {
 		session := &state.sessions[i]
-		if session.desk != nil {
-			state.syncDesktopSharing(session.desk)
-		}
 		t := session.term
 		if t == nil || t.shell == nil || t.ended {
 			continue

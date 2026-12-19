@@ -118,20 +118,6 @@ type DesktopMessages struct {
 	StripClipboardPreparing   string
 	StripClipboardRejected    string
 	StripClipboardPaused      string
-	StripClipboardOff         string
-	StripClipboardReady       string
-	StripClipboardWaiting     string
-	StripClipboardFailed      string
-	StripClipboardTimeout     string
-	TypeClipboardText         string
-	TypeClipboardConfirmFmt   string
-	TypeClipboardConfirm      string
-	TypeClipboardUnavailable  string
-	TypeClipboardEmpty        string
-	TypeClipboardReadFailed   string
-	TypeClipboardTooLongFmt   string
-	TypeClipboardChanged      string
-	TypeClipboardFailed       string
 	Disconnected              string
 	DisconnectedFmt           string
 	Reconnect                 string
